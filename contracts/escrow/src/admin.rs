@@ -939,7 +939,7 @@ impl Escrow {
 
         let admin = require_admin(&env)?;
         env.deployer()
-            .update_current_contract_wasm(new_wasm_hash.clone());
+            .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash.clone()));
         emit_contract_upgraded(&env, admin, new_wasm_hash);
         Ok(())
     }
@@ -1938,7 +1938,8 @@ impl Escrow {
         if caller != admin {
             return Err(ContractError::NotAuthorized);
         }
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        env.deployer()
+            .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash));
         Ok(())
     }
 

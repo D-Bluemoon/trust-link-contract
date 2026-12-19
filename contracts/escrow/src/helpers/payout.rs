@@ -147,6 +147,10 @@ pub fn calculate_dispute_allocations(
             .buyer
             .clone()
             .ok_or(ContractError::EscrowHasNoBuyer)?,
+        ResolutionType::Split(_) => escrow
+            .buyer
+            .clone()
+            .ok_or(ContractError::EscrowHasNoBuyer)?,
     };
 
     let mut transfers = Vec::new(env);

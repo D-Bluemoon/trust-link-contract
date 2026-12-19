@@ -376,6 +376,7 @@ impl DisputeData {
         self.resolution = match r {
             ResolutionType::Release => 1,
             ResolutionType::Refund => 2,
+            ResolutionType::Split(bps) => 1_000_000u32.saturating_add(bps),
         };
     }
 
@@ -383,6 +384,7 @@ impl DisputeData {
         match self.resolution {
             1 => Some(ResolutionType::Release),
             2 => Some(ResolutionType::Refund),
+            code if code >= 1_000_000 => Some(ResolutionType::Split(code - 1_000_000)),
             _ => None,
         }
     }
@@ -407,6 +409,7 @@ impl DisputeData {
 pub enum ResolutionType {
     Release,
     Refund,
+    Split(u32),
 }
 
 /// Configuration for protocol and arbitration fee rates in basis points.

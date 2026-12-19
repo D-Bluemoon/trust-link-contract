@@ -213,10 +213,10 @@ fn test_arbitration_fee_charged_once_across_appeal() {
         &soroban_sdk::BytesN::from_array(&env, &[0u8; 32]),
     );
 
-    // First resolution: arbitration fee of 50 is deducted and forwarded.
+    // First resolution: arbitration fee of 50 is deducted and held provisionally.
     client.resolve_dispute(&resolver, &id, &ResolutionType::Release);
     assert_eq!(client.get_total_arbitration_fees(&token), 50);
-    assert_eq!(balance(&env, &token, &fee_collector), 50);
+    assert_eq!(balance(&env, &token, &fee_collector), 0);
     assert_eq!(client.get_dispute(&id).unwrap().arbitration_fee, 50);
 
     // Appeal within the appeal window, then resolve again.
@@ -225,7 +225,7 @@ fn test_arbitration_fee_charged_once_across_appeal() {
 
     // No second arbitration fee: totals and the fee collector are unchanged.
     assert_eq!(client.get_total_arbitration_fees(&token), 50);
-    assert_eq!(balance(&env, &token, &fee_collector), 50);
+    assert_eq!(balance(&env, &token, &fee_collector), 0);
     assert_eq!(client.get_dispute(&id).unwrap().arbitration_fee, 50);
 
     // Finalize once the appeal window has elapsed.
