@@ -14,6 +14,7 @@
 
 extern crate std;
 
+use crate::malicious_token::{Attack, MaliciousToken, MaliciousTokenClient};
 use crate::{
     ContractError, Escrow, EscrowClient, EscrowState, Payee, MAX_BASKET_SIZE, MAX_SHIPPING_WINDOW,
 };
@@ -44,9 +45,11 @@ fn make_token(env: &Env) -> Tk {
 struct Fx {
     env: Env,
     contract_id: Address,
+    admin: Address,
     seller: Address,
     buyer: Address,
     resolver: Address,
+    fee_collector: Address,
 }
 
 fn setup() -> Fx {
@@ -66,9 +69,11 @@ fn setup() -> Fx {
     Fx {
         env,
         contract_id,
+        admin,
         seller,
         buyer,
         resolver,
+        fee_collector,
     }
 }
 
@@ -254,6 +259,46 @@ fn fund_basket_escrow_rejects_funding_at_expiry() {
     assert_eq!(primary.token.balance(&fx.contract_id), 0);
 }
 
+/// Control case for the expiry wiring above: a basket with a *future*
+/// `expires_at` must still fund normally. Without this, a regression that
+/// rejected every expiring basket would pass the rejection test.
+#[test]
+fn fund_basket_escrow_before_expiry_succeeds() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let primary = make_token(&fx.env);
+    let secondary = make_token(&fx.env);
+
+    fx.env.ledger().set_timestamp(1_000_000);
+    let expires_at = 1_000_000 + SHIPPING_WINDOW;
+
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&primary.address, &secondary.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &Some(expires_at),
+        &0_u64,
+    );
+
+    primary.admin.mint(&fx.buyer, &1_000);
+    secondary.admin.mint(&fx.buyer, &500);
+
+    // One second before the deadline funding must succeed.
+    fx.env.ledger().set_timestamp(expires_at - 1);
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Funded);
+    assert_eq!(primary.token.balance(&fx.buyer), 0);
+    assert_eq!(secondary.token.balance(&fx.buyer), 0);
+    assert_eq!(primary.token.balance(&fx.contract_id), 1_000);
+    assert_eq!(secondary.token.balance(&fx.contract_id), 500);
+}
+
 #[test]
 fn create_basket_escrow_at_maximum_size_stays_within_gas_baseline() {
     const MAX_CPU_INSNS: u64 = 50_000_000;
@@ -427,13 +472,17 @@ fn fund_basket_escrow_rejects_empty_basket_with_basket_token_mismatch() {
         &0_u64,
     );
 
-    // Simulate a corrupt/empty basket: clear the stored token entries directly.
+    // Simulate a corrupt/empty basket: clear the bounded storage value directly.
     fx.env.as_contract(&fx.contract_id, || {
-        let empty: Vec<crate::TokenEntry> = Vec::new(&fx.env);
+        let empty = crate::BoundedBasket::new(Vec::new(&fx.env));
         fx.env
             .storage()
             .persistent()
-            .set(&crate::DataKey::BasketTokens(escrow_id), &empty);
+            .set(&crate::DataKey::BasketTokensV2(escrow_id), &empty);
+        fx.env
+            .storage()
+            .persistent()
+            .remove(&crate::DataKey::BasketTokens(escrow_id));
     });
 
     let result = client.try_fund_basket_escrow(&escrow_id, &fx.buyer);
@@ -500,6 +549,31 @@ fn create_basket_escrow_rejects_zero_secondary_amount() {
         &fx.resolver,
         &vec_addr(&fx.env, &[&a.address, &zero.address, &c.address]),
         &vec_i128(&fx.env, &[1_000, 0, 200]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    assert_eq!(result, Err(Ok(ContractError::InvalidAmount)));
+}
+
+/// ERROR_CODES.md: a basket entry with `amount <= 0` is an amount error
+/// (`InvalidAmount`), and the primary entry is no exception — it previously
+/// reported `AmountBelowMinimum` instead.
+#[test]
+fn create_basket_escrow_rejects_zero_primary_amount() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let primary = make_token(&fx.env);
+    let secondary = make_token(&fx.env);
+
+    let result = client.try_create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&primary.address, &secondary.address]),
+        &vec_i128(&fx.env, &[0, 200]),
         &0_u32,
         &SHIPPING_WINDOW,
         &None::<soroban_sdk::String>,
@@ -1328,4 +1402,994 @@ fn create_basket_escrow_validates_shipping_window() {
         client.get_escrow(&escrow_id).shipping_window,
         SHIPPING_WINDOW
     );
+}
+
+// ── Issue #1230 – multi-resolver and fallback basket creation ───────────────
+
+/// Five distinct resolver addresses for 3-of-5 committee tests.
+fn five_resolvers(env: &Env) -> std::vec::Vec<Address> {
+    (0..5).map(|_| Address::generate(env)).collect()
+}
+
+#[test]
+fn create_basket_escrow_multi_with_3_of_5_resolvers() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let primary = make_token(&fx.env);
+    let b = make_token(&fx.env);
+    let c = make_token(&fx.env);
+
+    let resolvers = five_resolvers(&fx.env);
+    let resolver_refs: std::vec::Vec<&Address> = resolvers.iter().collect();
+
+    let escrow_id = client.create_basket_escrow_multi(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &vec_addr(&fx.env, &resolver_refs),
+        &3_u32,
+        &primary.address,
+        &1_000_i128,
+        &vec_addr(&fx.env, &[&b.address, &c.address]),
+        &vec_i128(&fx.env, &[500, 200]),
+        &0_u32,
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    // The primary plus both additional tokens are persisted in order.
+    let entries = client.get_basket_tokens(&escrow_id).unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries.get(0).unwrap().token, primary.address);
+    assert_eq!(entries.get(0).unwrap().amount, 1_000);
+    assert_eq!(entries.get(1).unwrap().token, b.address);
+    assert_eq!(entries.get(2).unwrap().token, c.address);
+
+    // The escrow carries a 3-of-5 multi-resolver committee, not a Single.
+    let escrow = client.get_escrow(&escrow_id);
+    assert_eq!(escrow.state, EscrowState::Pending);
+    assert_eq!(escrow.token, primary.address);
+    assert_eq!(escrow.amount, 1_000);
+    match escrow.resolvers {
+        crate::ResolverSet::Multi(m) => {
+            assert_eq!(m.threshold, 3);
+            assert_eq!(m.resolvers.len(), 5);
+        }
+        _ => panic!("expected ResolverSet::Multi"),
+    }
+}
+
+#[test]
+fn multi_resolver_basket_dispute_votes_and_settles_all_tokens() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let primary = make_token(&fx.env);
+    let b = make_token(&fx.env);
+    let c = make_token(&fx.env);
+
+    let resolvers = five_resolvers(&fx.env);
+    let resolver_refs: std::vec::Vec<&Address> = resolvers.iter().collect();
+
+    let escrow_id = client.create_basket_escrow_multi(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &vec_addr(&fx.env, &resolver_refs),
+        &3_u32,
+        &primary.address,
+        &1_000_i128,
+        &vec_addr(&fx.env, &[&b.address, &c.address]),
+        &vec_i128(&fx.env, &[500, 200]),
+        &0_u32,
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    primary.admin.mint(&fx.buyer, &1_000);
+    b.admin.mint(&fx.buyer, &500);
+    c.admin.mint(&fx.buyer, &200);
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+
+    client.raise_dispute(
+        &fx.buyer,
+        &escrow_id,
+        &soroban_sdk::Symbol::new(&fx.env, "OTHER"),
+        &soroban_sdk::Bytes::from_slice(&fx.env, b"basket dispute"),
+        &soroban_sdk::BytesN::from_array(&fx.env, &[0xab; 32]),
+    );
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Disputed);
+
+    // Two of five votes are below the 3-vote threshold.
+    client.vote(&resolvers[0], &escrow_id, &crate::ResolutionType::Release);
+    client.vote(&resolvers[1], &escrow_id, &crate::ResolutionType::Release);
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Disputed);
+    assert_eq!(client.get_resolver_votes(&escrow_id).len(), 2);
+
+    // The third vote meets the threshold and moves to PendingFinalization.
+    client.vote(&resolvers[2], &escrow_id, &crate::ResolutionType::Release);
+    assert_eq!(
+        client.get_escrow(&escrow_id).state,
+        EscrowState::PendingFinalization
+    );
+    assert_eq!(client.get_resolver_votes(&escrow_id).len(), 3);
+
+    fx.env
+        .ledger()
+        .set_timestamp(fx.env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
+    client.finalize_dispute(&fx.seller, &escrow_id);
+
+    // Every basket token is paid to the winning seller, none stranded. The
+    // 50 bps platform fee set up by the fixture applies to the primary token
+    // only; additional basket tokens pay out in full.
+    assert_eq!(primary.token.balance(&fx.seller), 995);
+    assert_eq!(b.token.balance(&fx.seller), 500);
+    assert_eq!(c.token.balance(&fx.seller), 200);
+    assert_eq!(primary.token.balance(&fx.contract_id), 0);
+    assert_eq!(b.token.balance(&fx.contract_id), 0);
+    assert_eq!(c.token.balance(&fx.contract_id), 0);
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Completed);
+}
+
+#[test]
+fn create_basket_escrow_fallback_settles_basket_on_backup_refund() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let primary = make_token(&fx.env);
+    let b = make_token(&fx.env);
+
+    let backup = Address::generate(&fx.env);
+    let now = fx.env.ledger().timestamp();
+    let dispute_deadline = now + crate::MIN_FALLBACK_DEADLINE_OFFSET;
+
+    let escrow_id = client.create_basket_escrow_fallback(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &backup,
+        &dispute_deadline,
+        &primary.address,
+        &1_000_i128,
+        &vec_addr(&fx.env, &[&b.address]),
+        &vec_i128(&fx.env, &[500]),
+        &0_u32,
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    let escrow = client.get_escrow(&escrow_id);
+    assert_eq!(escrow.state, EscrowState::Pending);
+    assert_eq!(client.get_basket_tokens(&escrow_id).unwrap().len(), 2);
+    match escrow.resolvers {
+        crate::ResolverSet::Fallback(f) => {
+            assert_eq!(f.primary, fx.resolver);
+            assert_eq!(f.backup, backup);
+            assert_eq!(f.dispute_deadline, dispute_deadline);
+        }
+        _ => panic!("expected ResolverSet::Fallback"),
+    }
+
+    primary.admin.mint(&fx.buyer, &1_000);
+    b.admin.mint(&fx.buyer, &500);
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+
+    client.raise_dispute(
+        &fx.buyer,
+        &escrow_id,
+        &soroban_sdk::Symbol::new(&fx.env, "OTHER"),
+        &soroban_sdk::Bytes::from_slice(&fx.env, b"basket dispute"),
+        &soroban_sdk::BytesN::from_array(&fx.env, &[0xab; 32]),
+    );
+
+    // The backup becomes authorized at the fallback deadline.
+    fx.env.ledger().set_timestamp(dispute_deadline);
+    client.resolve_dispute(&backup, &escrow_id, &crate::ResolutionType::Refund);
+    assert_eq!(
+        client.get_escrow(&escrow_id).state,
+        EscrowState::PendingFinalization
+    );
+
+    fx.env
+        .ledger()
+        .set_timestamp(fx.env.ledger().timestamp() + crate::APPEAL_WINDOW + 1);
+    client.finalize_dispute(&fx.seller, &escrow_id);
+
+    // The refund returns the primary minus the fixture's 50 bps platform fee;
+    // the additional basket token is refunded in full.
+    assert_eq!(primary.token.balance(&fx.buyer), 995);
+    assert_eq!(b.token.balance(&fx.buyer), 500);
+    assert_eq!(primary.token.balance(&fx.contract_id), 0);
+    assert_eq!(b.token.balance(&fx.contract_id), 0);
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Refunded);
+}
+
+// ── Issue #1221 – atomic inflow verification in fund_basket_escrow ──────────
+
+/// A fee-on-transfer token reports a successful `transfer` while crediting
+/// less than the pledged amount. `fund_basket_escrow` must detect the
+/// shortfall with its post-transfer balance check and abort the whole
+/// invocation, rolling back the transfers that already succeeded.
+#[test]
+fn fund_basket_escrow_rejects_fee_on_transfer_token_and_rolls_back() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let primary = make_token(&fx.env);
+    let malicious = fx.env.register(MaliciousToken, ());
+    let mclient = MaliciousTokenClient::new(&fx.env, &malicious);
+
+    let primary_amount = 1_000_i128;
+    let malicious_amount = 500_i128;
+
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&primary.address, &malicious]),
+        &vec_i128(&fx.env, &[primary_amount, malicious_amount]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    primary.admin.mint(&fx.buyer, &primary_amount);
+    mclient.mint(&fx.buyer, &malicious_amount);
+    mclient.set_attack(&Attack::FeeOnTransfer);
+
+    let result = client.try_fund_basket_escrow(&escrow_id, &fx.buyer);
+    assert_eq!(result, Err(Ok(ContractError::InsufficientBalance)));
+
+    // Atomic revert: even the primary token transfer that already succeeded is
+    // rolled back when the secondary token under-funds the contract.
+    assert_eq!(primary.token.balance(&fx.buyer), primary_amount);
+    assert_eq!(primary.token.balance(&fx.contract_id), 0);
+    assert_eq!(mclient.balance(&fx.buyer), malicious_amount);
+    assert_eq!(mclient.balance(&fx.contract_id), 0);
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Pending);
+    assert_eq!(client.get_basket_tokens(&escrow_id).unwrap().len(), 2);
+}
+
+// ── Issue #1220 – token allowlist gating for every basket token ─────────────
+
+/// When the token allowlist is enabled, every token in the basket — not just
+/// the primary at index 0 — must be allowlisted. A single unapproved token
+/// rejects the entire basket with `TokenNotAllowed`.
+#[test]
+fn create_basket_escrow_rejects_unallowlisted_secondary_token() {
+    let fx = setup();
+    let admin = Address::generate(&fx.env);
+    let fee_collector = Address::generate(&fx.env);
+    let contract_id = fx.env.register(crate::Escrow, ());
+    let client = EscrowClient::new(&fx.env, &contract_id);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    // Tokens A and B are allowlisted; C is deliberately not.
+    let a = make_token(&fx.env);
+    let b = make_token(&fx.env);
+    let c = make_token(&fx.env);
+    client.set_token_allowlist_enabled(&admin, &true);
+    client.add_allowed_token(&admin, &a.address);
+    client.add_allowed_token(&admin, &b.address);
+
+    // All-allowlisted basket succeeds.
+    let ok_id = client.create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    assert_eq!(client.get_basket_tokens(&ok_id).unwrap().len(), 2);
+
+    // Swapping the allowlisted secondary B for the unapproved C must reject
+    // the whole basket, even though the primary token A is allowlisted.
+    let rejected = client.try_create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &c.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    assert_eq!(rejected, Err(Ok(ContractError::TokenNotAllowed)));
+}
+
+/// With the allowlist disabled (the default), basket creation stays a no-op
+/// for token gating and accepts any token set.
+#[test]
+fn create_basket_escrow_accepts_any_token_when_allowlist_disabled() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+    let c = make_token(&fx.env);
+
+    // No `set_token_allowlist_enabled`/`add_allowed_token` calls.
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &c.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    assert_eq!(client.get_basket_tokens(&escrow_id).unwrap().len(), 2);
+}
+
+// Issue #1219 - protocol/platform fees on secondary basket tokens
+
+/// Writes a treasury directly into the global config. The public
+/// `set_treasury`/`accept_treasury` flow cannot install the *first* treasury
+/// (`validate_treasury_change` requires an existing one), so tests seed it via
+/// the internal writer.
+fn set_treasury(fx: &Fx, treasury: &Address) {
+    fx.env.as_contract(&fx.contract_id, || {
+        crate::internal::write_treasury(&fx.env, treasury);
+    });
+}
+
+fn fee(amount: i128, bps: i128) -> i128 {
+    amount * bps / 10_000
+}
+
+#[test]
+fn confirm_delivery_collects_protocol_and_platform_fees_on_basket_tokens() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env); // primary
+    let b = make_token(&fx.env); // secondary
+    let c = make_token(&fx.env); // secondary
+    let treasury = Address::generate(&fx.env);
+
+    // 1% protocol fee (per-escrow, used by confirm_delivery) + 2% platform fee.
+    client.set_platform_fee(&fx.admin, &200_u32);
+    set_treasury(&fx, &treasury);
+
+    let a_amount = 10_000_i128;
+    let b_amount = 5_000_i128;
+    let c_amount = 2_000_i128;
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address, &c.address]),
+        &vec_i128(&fx.env, &[a_amount, b_amount, c_amount]),
+        &100_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    a.admin.mint(&fx.buyer, &a_amount);
+    b.admin.mint(&fx.buyer, &b_amount);
+    c.admin.mint(&fx.buyer, &c_amount);
+    client.fund_basket_escrow(&escrow_id, &fx.buyer);
+    client.mark_shipped(
+        &fx.seller,
+        &escrow_id,
+        &soroban_sdk::String::from_str(&fx.env, "TRACK-1219"),
+    );
+    client.confirm_delivery(&fx.buyer, &escrow_id, &true);
+
+    // Primary token keeps its existing treatment: only the protocol fee is
+    // taken (no platform fee is charged on the primary on this path).
+    assert_eq!(
+        a.token.balance(&fx.fee_collector),
+        0,
+        "primary protocol fee is accrued, not paid out immediately"
+    );
+    assert_eq!(
+        a.token.balance(&fx.contract_id),
+        fee(a_amount, 100),
+        "primary protocol fee accrued in the contract"
+    );
+    assert_eq!(a.token.balance(&treasury), 0, "no platform fee on primary");
+    assert_eq!(
+        a.token.balance(&fx.seller),
+        a_amount - fee(a_amount, 100),
+        "primary net to seller"
+    );
+
+    // Secondary tokens are charged both protocol (1%) and platform (2%) fees.
+    for (tk, amount) in [(&b, b_amount), (&c, c_amount)] {
+        assert_eq!(
+            tk.token.balance(&fx.seller),
+            amount - fee(amount, 100) - fee(amount, 200),
+            "secondary net to seller"
+        );
+        assert_eq!(
+            tk.token.balance(&fx.fee_collector),
+            0,
+            "secondary protocol fee is accrued, not paid out immediately"
+        );
+        assert_eq!(
+            tk.token.balance(&fx.contract_id),
+            fee(amount, 100),
+            "secondary protocol fee accrued in the contract"
+        );
+        assert_eq!(
+            tk.token.balance(&treasury),
+            fee(amount, 200),
+            "secondary platform fee"
+        );
+        assert_eq!(
+            tk.token.balance(&fx.contract_id),
+            fee(amount, 100),
+            "only the accrued protocol fee remains"
+        );
+    }
+}
+
+#[test]
+fn refund_paths_return_gross_basket_tokens_without_fees() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let treasury = Address::generate(&fx.env);
+
+    // Configure both fee rates so a fee leak on refunds would be visible.
+    client.set_platform_fee(&fx.admin, &200_u32);
+    set_treasury(&fx, &treasury);
+
+    let a = make_token(&fx.env);
+    let b = make_token(&fx.env);
+    let a_amount = 10_000_i128;
+    let b_amount = 5_000_i128;
+
+    // Refund path 1: mutual_cancel.
+    let mutual_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address]),
+        &vec_i128(&fx.env, &[a_amount, b_amount]),
+        &100_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    a.admin.mint(&fx.buyer, &a_amount);
+    b.admin.mint(&fx.buyer, &b_amount);
+    client.fund_basket_escrow(&mutual_id, &fx.buyer);
+    client.mutual_cancel(&mutual_id);
+
+    assert_eq!(a.token.balance(&fx.buyer), a_amount);
+    assert_eq!(b.token.balance(&fx.buyer), b_amount);
+    assert_eq!(a.token.balance(&fx.fee_collector), 0);
+    assert_eq!(b.token.balance(&fx.fee_collector), 0);
+    assert_eq!(a.token.balance(&treasury), 0);
+    assert_eq!(b.token.balance(&treasury), 0);
+    assert_eq!(a.token.balance(&fx.contract_id), 0);
+    assert_eq!(b.token.balance(&fx.contract_id), 0);
+
+    // Refund path 2: cancel_escrow (buyer cancellation of a funded escrow).
+    // Use a fresh buyer so the two refunds' balances don't accumulate.
+    let buyer2 = Address::generate(&fx.env);
+    let cancel_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(buyer2.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address]),
+        &vec_i128(&fx.env, &[a_amount, b_amount]),
+        &100_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    a.admin.mint(&buyer2, &a_amount);
+    b.admin.mint(&buyer2, &b_amount);
+    client.fund_basket_escrow(&cancel_id, &buyer2);
+    client.cancel_escrow(&buyer2, &cancel_id);
+
+    assert_eq!(a.token.balance(&buyer2), a_amount);
+    assert_eq!(b.token.balance(&buyer2), b_amount);
+    assert_eq!(a.token.balance(&fx.fee_collector), 0);
+    assert_eq!(b.token.balance(&fx.fee_collector), 0);
+    assert_eq!(a.token.balance(&treasury), 0);
+    assert_eq!(b.token.balance(&treasury), 0);
+    assert_eq!(a.token.balance(&fx.contract_id), 0);
+    assert_eq!(b.token.balance(&fx.contract_id), 0);
+}
+
+// ── Issue #1220 – token allowlist gating for every basket token ─────────────
+
+/// When the token allowlist is enabled, every token in the basket — not just
+/// the primary at index 0 — must be allowlisted. A single unapproved token
+/// rejects the entire basket with `TokenNotAllowed`.
+#[test]
+fn create_basket_escrow_rejects_unallowlisted_secondary_token_additional_case() {
+    let fx = setup();
+    let admin = Address::generate(&fx.env);
+    let fee_collector = Address::generate(&fx.env);
+    let contract_id = fx.env.register(crate::Escrow, ());
+    let client = EscrowClient::new(&fx.env, &contract_id);
+    client.initialize(&admin, &fee_collector, &0_u32);
+
+    // Tokens A and B are allowlisted; C is deliberately not.
+    let a = make_token(&fx.env);
+    let b = make_token(&fx.env);
+    let c = make_token(&fx.env);
+    client.set_token_allowlist_enabled(&admin, &true);
+    client.add_allowed_token(&admin, &a.address);
+    client.add_allowed_token(&admin, &b.address);
+
+    // All-allowlisted basket succeeds.
+    let ok_id = client.create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    assert_eq!(client.get_basket_tokens(&ok_id).unwrap().len(), 2);
+
+    // Swapping the allowlisted secondary B for the unapproved C must reject
+    // the whole basket, even though the primary token A is allowlisted.
+    let rejected = client.try_create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &c.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    assert_eq!(rejected, Err(Ok(ContractError::TokenNotAllowed)));
+}
+
+/// With the allowlist disabled (the default), basket creation stays a no-op
+/// for token gating and accepts any token set.
+#[test]
+fn create_basket_escrow_accepts_any_token_when_allowlist_disabled_additional_case() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+    let c = make_token(&fx.env);
+
+    // No `set_token_allowlist_enabled`/`add_allowed_token` calls.
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &c.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    assert_eq!(client.get_basket_tokens(&escrow_id).unwrap().len(), 2);
+}
+
+// ── Issue #1221 – atomic inflow verification in fund_basket_escrow ──────────
+
+/// A fee-on-transfer token reports a successful `transfer` while crediting
+/// less than the pledged amount. `fund_basket_escrow` must detect the
+/// shortfall with its post-transfer balance check and abort the whole
+/// invocation, rolling back the transfers that already succeeded.
+#[test]
+fn fund_basket_escrow_rejects_fee_on_transfer_token_and_rolls_back_additional_case() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let primary = make_token(&fx.env);
+    let malicious = fx.env.register(MaliciousToken, ());
+    let mclient = MaliciousTokenClient::new(&fx.env, &malicious);
+
+    let primary_amount = 1_000_i128;
+    let malicious_amount = 500_i128;
+
+    let escrow_id = client.create_basket_escrow(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&primary.address, &malicious]),
+        &vec_i128(&fx.env, &[primary_amount, malicious_amount]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    primary.admin.mint(&fx.buyer, &primary_amount);
+    mclient.mint(&fx.buyer, &malicious_amount);
+    mclient.set_attack(&Attack::FeeOnTransfer);
+
+    let result = client.try_fund_basket_escrow(&escrow_id, &fx.buyer);
+    assert_eq!(result, Err(Ok(ContractError::InsufficientBalance)));
+
+    // Atomic revert: even the primary token transfer that already succeeded is
+    // rolled back when the secondary token under-funds the contract.
+    assert_eq!(primary.token.balance(&fx.buyer), primary_amount);
+    assert_eq!(primary.token.balance(&fx.contract_id), 0);
+    assert_eq!(mclient.balance(&fx.buyer), malicious_amount);
+    assert_eq!(mclient.balance(&fx.contract_id), 0);
+    assert_eq!(client.get_escrow(&escrow_id).state, EscrowState::Pending);
+}
+
+// ── Issue #1222 – duplicate token detection across the whole basket ─────────
+
+/// The bounded pairwise duplicate scan must catch a collision between two
+/// secondary tokens anywhere in the vector, not just adjacent entries or the
+/// primary token. This 5-token basket repeats `d` at positions 3 and 4.
+#[test]
+fn create_basket_escrow_rejects_duplicate_token_in_five_token_basket() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+    let b = make_token(&fx.env);
+    let c = make_token(&fx.env);
+    let d = make_token(&fx.env);
+
+    let result = client.try_create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(
+            &fx.env,
+            &[&a.address, &b.address, &c.address, &d.address, &d.address],
+        ),
+        &vec_i128(&fx.env, &[100, 200, 300, 400, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+    assert_eq!(result, Err(Ok(ContractError::BasketTokenMismatch)));
+}
+
+// ---------------------------------------------------------------------------
+// #1441 — fund_basket_escrow validates expiry once, both kinds still rejected
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fund_basket_escrow_rejects_custom_expiry_and_blanket_window() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+    let b = make_token(&fx.env);
+    a.admin.mint(&fx.buyer, &1_000);
+    b.admin.mint(&fx.buyer, &500);
+    let now = fx.env.ledger().timestamp();
+
+    // Custom `expires_at` expiration.
+    let custom = client.create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &Some(now + 100),
+        &0_u64,
+    );
+    // Blanket PENDING_EXPIRY_WINDOW expiration (no custom expiry).
+    let blanket = client.create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &None::<u64>,
+        &0_u64,
+    );
+
+    fx.env.ledger().set_timestamp(now + 100);
+    assert_eq!(
+        client.try_fund_basket_escrow(&custom, &fx.buyer),
+        Err(Ok(ContractError::EscrowExpired))
+    );
+
+    fx.env
+        .ledger()
+        .set_timestamp(now + crate::PENDING_EXPIRY_WINDOW + 1);
+    assert_eq!(
+        client.try_fund_basket_escrow(&blanket, &fx.buyer),
+        Err(Ok(ContractError::EscrowExpired))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #1440 — grace period persisted, vendor index written once
+// ---------------------------------------------------------------------------
+
+#[test]
+fn create_basket_escrow_persists_grace_period_and_indexes_vendor_once() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+    let b = make_token(&fx.env);
+    let now = fx.env.ledger().timestamp();
+
+    let id = client.create_basket_escrow(
+        &fx.seller,
+        &None::<Address>,
+        &fx.resolver,
+        &vec_addr(&fx.env, &[&a.address, &b.address]),
+        &vec_i128(&fx.env, &[1_000, 500]),
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &Some(now + 1_000),
+        &3_600_u64,
+    );
+
+    let escrow = client.get_escrow(&id);
+    assert_eq!(escrow.grace_period, 3_600);
+    assert_eq!(escrow.expires_at, Some(now + 1_000));
+    let ids = client.get_escrows_by_vendor(&fx.seller, &0, &50);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids.get(0).unwrap(), id);
+}
+
+// ---------------------------------------------------------------------------
+// #1443 — expiry + grace parity for multi / fallback baskets
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multi_and_fallback_baskets_support_expiry_and_grace_period() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+    let b = make_token(&fx.env);
+    let now = fx.env.ledger().timestamp();
+    let expiry = now + 3_600;
+    let grace = 1_800_u64;
+
+    let resolvers = five_resolvers(&fx.env);
+    let refs: std::vec::Vec<&Address> = resolvers.iter().collect();
+    let multi = client.create_basket_escrow_multi(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &vec_addr(&fx.env, &refs),
+        &3_u32,
+        &a.address,
+        &1_000_i128,
+        &vec_addr(&fx.env, &[&b.address]),
+        &vec_i128(&fx.env, &[500]),
+        &0_u32,
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &Some(expiry),
+        &grace,
+    );
+    let backup = Address::generate(&fx.env);
+    let fallback = client.create_basket_escrow_fallback(
+        &fx.seller,
+        &Some(fx.buyer.clone()),
+        &fx.resolver,
+        &backup,
+        &(now + 86_400 + 10),
+        &a.address,
+        &1_000_i128,
+        &vec_addr(&fx.env, &[&b.address]),
+        &vec_i128(&fx.env, &[500]),
+        &0_u32,
+        &0_u32,
+        &SHIPPING_WINDOW,
+        &None::<soroban_sdk::String>,
+        &Some(expiry),
+        &grace,
+    );
+
+    for id in [multi, fallback] {
+        let e = client.get_escrow(&id);
+        assert_eq!(e.expires_at, Some(expiry));
+        assert_eq!(e.grace_period, grace);
+    }
+    assert_eq!(client.get_escrows_by_vendor(&fx.seller, &0, &50).len(), 2);
+
+    // Fund the fallback basket early, then reclaim after expiry.
+    a.admin.mint(&fx.buyer, &1_000);
+    b.admin.mint(&fx.buyer, &500);
+    client.fund_basket_escrow(&fallback, &fx.buyer);
+    assert_eq!(
+        client.try_reclaim_expired(&fallback),
+        Err(Ok(ContractError::InvalidState))
+    );
+    fx.env.ledger().set_timestamp(expiry + grace);
+    client.reclaim_expired(&fallback);
+    assert_eq!(client.get_escrow(&fallback).state, EscrowState::Expired);
+    assert_eq!(a.token.balance(&fx.buyer), 1_000);
+    assert_eq!(b.token.balance(&fx.buyer), 500);
+
+    // The unfunded multi basket can no longer be funded after expiry.
+    assert_eq!(
+        client.try_fund_basket_escrow(&multi, &fx.buyer),
+        Err(Ok(ContractError::EscrowExpired))
+    );
+}
+
+#[test]
+fn basket_fallback_enforces_deadline_bounds_like_single_token_fallback() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+    let backup = Address::generate(&fx.env);
+    let now = fx.env.ledger().timestamp();
+
+    for deadline in [now + 10, now + crate::MAX_FALLBACK_DEADLINE_OFFSET + 1] {
+        let r = client.try_create_basket_escrow_fallback(
+            &fx.seller,
+            &None::<Address>,
+            &fx.resolver,
+            &backup,
+            &deadline,
+            &a.address,
+            &1_000_i128,
+            &Vec::new(&fx.env),
+            &Vec::new(&fx.env),
+            &0_u32,
+            &0_u32,
+            &SHIPPING_WINDOW,
+            &None::<soroban_sdk::String>,
+            &None::<u64>,
+            &0_u64,
+        );
+        assert_eq!(r, Err(Ok(ContractError::InvalidFallbackDeadline)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #1442 — uniform validation matrix across all three basket constructors
+// ---------------------------------------------------------------------------
+
+/// Calls each of the three basket constructors with the given knobs and
+/// returns their results in order (single, multi, fallback).
+fn try_all_constructors(
+    fx: &Fx,
+    token: &Address,
+    fee_bps: u32,
+    shipping_window: u64,
+    grace_period: u64,
+    resolver: &Address,
+) -> [Result<(), ContractError>; 3] {
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let now = fx.env.ledger().timestamp();
+    let none_notes = None::<soroban_sdk::String>;
+    let expires = Some(now + 1_000);
+    let no_addrs = Vec::<Address>::new(&fx.env);
+    let no_amts = Vec::<i128>::new(&fx.env);
+
+    let single = client
+        .try_create_basket_escrow(
+            &fx.seller,
+            &None::<Address>,
+            resolver,
+            &vec_addr(&fx.env, &[token]),
+            &vec_i128(&fx.env, &[1_000]),
+            &fee_bps,
+            &shipping_window,
+            &none_notes,
+            &expires,
+            &grace_period,
+        )
+        .map(|_| ())
+        .map_err(|e| e.unwrap());
+    let multi = client
+        .try_create_basket_escrow_multi(
+            &fx.seller,
+            &None::<Address>,
+            &vec_addr(&fx.env, &[resolver]),
+            &1_u32,
+            token,
+            &1_000_i128,
+            &no_addrs,
+            &no_amts,
+            &fee_bps,
+            &0_u32,
+            &shipping_window,
+            &none_notes,
+            &expires,
+            &grace_period,
+        )
+        .map(|_| ())
+        .map_err(|e| e.unwrap());
+    let backup = Address::generate(&fx.env);
+    let fallback = client
+        .try_create_basket_escrow_fallback(
+            &fx.seller,
+            &None::<Address>,
+            resolver,
+            &backup,
+            &(now + 86_400 + 10),
+            token,
+            &1_000_i128,
+            &no_addrs,
+            &no_amts,
+            &fee_bps,
+            &0_u32,
+            &shipping_window,
+            &none_notes,
+            &expires,
+            &grace_period,
+        )
+        .map(|_| ())
+        .map_err(|e| e.unwrap());
+    [single, multi, fallback]
+}
+
+#[test]
+fn basket_constructors_enforce_uniform_validation() {
+    let fx = setup();
+    let client = EscrowClient::new(&fx.env, &fx.contract_id);
+    let a = make_token(&fx.env);
+
+    // Baseline: all three succeed.
+    for r in try_all_constructors(&fx, &a.address, 0, SHIPPING_WINDOW, 0, &fx.resolver) {
+        assert_eq!(r, Ok(()));
+    }
+
+    // GracePeriodTooLong
+    for r in try_all_constructors(
+        &fx,
+        &a.address,
+        0,
+        SHIPPING_WINDOW,
+        crate::MAX_GRACE_PERIOD + 1,
+        &fx.resolver,
+    ) {
+        assert_eq!(r, Err(ContractError::GracePeriodTooLong));
+    }
+
+    // InvalidShippingWindow
+    for r in try_all_constructors(&fx, &a.address, 0, MAX_SHIPPING_WINDOW + 1, 0, &fx.resolver) {
+        assert_eq!(r, Err(ContractError::InvalidShippingWindow));
+    }
+
+    // FeeExceedsMax (per-escrow cap)
+    for r in try_all_constructors(&fx, &a.address, 10_000, SHIPPING_WINDOW, 0, &fx.resolver) {
+        assert_eq!(r, Err(ContractError::FeeExceedsMax));
+    }
+
+    // UnauthorizedResolver (strict mode, resolver not approved)
+    client.set_resolver_strict(&fx.admin, &true);
+    for r in try_all_constructors(&fx, &a.address, 0, SHIPPING_WINDOW, 0, &fx.resolver) {
+        assert_eq!(r, Err(ContractError::UnauthorizedResolver));
+    }
+    client.set_resolver_strict(&fx.admin, &false);
+
+    // TokenNotAllowed (allowlist enabled, token not listed)
+    client.set_token_allowlist_enabled(&fx.admin, &true);
+    for r in try_all_constructors(&fx, &a.address, 0, SHIPPING_WINDOW, 0, &fx.resolver) {
+        assert_eq!(r, Err(ContractError::TokenNotAllowed));
+    }
 }

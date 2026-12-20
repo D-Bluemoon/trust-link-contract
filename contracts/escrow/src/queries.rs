@@ -3,7 +3,7 @@
 use crate::internal::*;
 use crate::types::Message;
 use crate::*;
-use soroban_sdk::{contractimpl, Address, Env, Vec};
+use soroban_sdk::{contractimpl, token, Address, Env, Vec};
 
 #[contractimpl]
 impl Escrow {
@@ -64,14 +64,76 @@ impl Escrow {
         if load_escrow(&env, escrow_id).is_err() {
             return None;
         }
-        // Return Some(Vec) - empty for single-token, populated for basket
-        Some(load_basket_tokens(&env, escrow_id))
+        // Return Some(Vec) - empty for single-token, populated for basket.
+        // The query ABI stays `Vec<TokenEntry>`; the bounded wrapper is an
+        // internal storage representation only.
+        Some(load_basket_tokens(&env, escrow_id).into_inner())
+    }
+
+    /// Returns pledged versus custodied balances for every token in a basket
+    /// escrow.
+    ///
+    /// Each entry pairs the amount recorded at creation with the contract's
+    /// current SEP-41 balance for that token, so integrators can tell whether
+    /// the basket has been funded, partially paid out, or already drained.
+    /// Reverts with [`ContractError::EscrowNotFound`] if `escrow_id` does not
+    /// exist. Single-token escrows have no stored basket and return an empty
+    /// vector. Read-only: the only state touched is the TTL extension of the
+    /// basket entry.
+    pub fn get_basket_balances(
+        env: Env,
+        escrow_id: u64,
+    ) -> Result<Vec<TokenBalanceInfo>, ContractError> {
+        load_escrow(&env, escrow_id)?;
+
+        let basket_tokens = load_basket_tokens(&env, escrow_id);
+        let contract = env.current_contract_address();
+        let mut balances = Vec::new(&env);
+        for i in 0..basket_tokens.len() {
+            let entry = basket_tokens
+                .get(i)
+                .ok_or(ContractError::BasketIndexOutOfBounds)?;
+            let contract_balance = token::Client::new(&env, &entry.token).balance(&contract);
+            balances.push_back(TokenBalanceInfo {
+                token: entry.token,
+                pledged_amount: entry.amount,
+                contract_balance,
+            });
+        }
+        Ok(balances)
     }
 
     /// Returns the full escrow record for `escrow_id`. Reverts with
     /// `EscrowNotFound` if it does not exist.
     pub fn get_escrow(env: Env, escrow_id: u64) -> Result<EscrowData, ContractError> {
         load_escrow(&env, escrow_id)
+    }
+
+    /// Returns an escrow record after authenticating `caller`. Buyers,
+    /// payees, resolvers, and the contract admin receive the original notes;
+    /// other authenticated callers receive the same record with notes masked.
+    pub fn get_escrow_private(
+        env: Env,
+        caller: Address,
+        escrow_id: u64,
+    ) -> Result<EscrowData, ContractError> {
+        caller.require_auth();
+
+        let mut escrow = load_escrow(&env, escrow_id)?;
+        let is_buyer = escrow.buyer.as_ref() == Some(&caller);
+        let is_payee = escrow
+            .payees
+            .inner
+            .iter()
+            .any(|payee| payee.address == caller);
+        let is_resolver = escrow.resolvers.contains(&caller);
+        let is_admin = require_admin(&env).is_ok_and(|admin| admin == caller);
+
+        if !(is_buyer || is_payee || is_resolver || is_admin) {
+            escrow.notes = soroban_sdk::String::from_str(&env, "");
+        }
+
+        Ok(escrow)
     }
 
     /// Returns the full state transition history for an escrow as
@@ -217,6 +279,12 @@ impl Escrow {
     /// `increment_sharded_counter`) to avoid a single contended instance key;
     /// this view re-aggregates them, including any value written by a
     /// pre-sharding deployment.
+    ///
+    /// Dispute accounting: `total_disputed` counts **unique escrows** that
+    /// were ever disputed (an appeal does not re-increment it), while
+    /// `total_appeals` counts every appeal cycle across the contract. An
+    /// escrow disputed once and appealed twice contributes `1` to
+    /// `total_disputed` and `2` to `total_appeals`.
     pub fn get_stats(env: Env) -> ContractStats {
         ContractStats {
             total_created: read_counter_total(&env, COUNTER_KIND_CREATED, &DataKey::TotalCreated),
@@ -235,6 +303,8 @@ impl Escrow {
                 COUNTER_KIND_REFUNDED,
                 &DataKey::TotalRefunded,
             ),
+            // Appeals have no pre-sharding history, so only the shards count.
+            total_appeals: read_sharded_counter_total(&env, COUNTER_KIND_APPEALS),
         }
     }
 
@@ -310,5 +380,17 @@ impl Escrow {
             fee_collector,
             escrow_count,
         })
+    }
+
+    /// Returns the complete chronological list of on-chain upgrade records.
+    ///
+    /// Each entry is an [`UpgradeRecord`] appended by `execute_upgrade` and
+    /// is immutable after insertion — the list forms a tamper-evident audit
+    /// ledger. Returns an empty `Vec` if the contract has never been upgraded.
+    pub fn get_upgrade_history(env: Env) -> soroban_sdk::Vec<crate::types::UpgradeRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::UpgradeHistory)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
     }
 }
